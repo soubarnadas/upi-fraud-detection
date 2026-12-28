@@ -1,0 +1,407 @@
+diff --git a/app.py b/app.py
+index 38df1da..d401b83 100644
+--- a/app.py
++++ b/app.py
+@@ -58,14 +58,7 @@ SCENARIOS = {
+ 
+ @app.route("/", methods=["GET"])
+ def index():
+-    scenario_key = "drain"
+-    if request.args:
+-        # Check query params for scenario selection
+-        for k in request.args:
+-            if k == "scenario":
+-                val = request.args[k]
+-                scenario_key = val[0] if isinstance(val, list) else val
+-                break
++    scenario_key = request.args.get("scenario", "drain")
+ 
+     selected_tx = SCENARIOS.get(scenario_key, SCENARIOS["drain"])
+     
+@@ -86,10 +79,9 @@ def index():
+ @app.route("/score", methods=["POST"])
+ def score():
+     try:
+-        if request.json:
+-            data = request.json
+-        else:
+-            data = request.form
++        data = request.get_json(silent=True) if request.is_json else request.form
++        if not data:
++            return jsonify({"error": "Empty or invalid request body"}), 400
+ 
+         payload = TransactionPayload(
+             step=int(data.get("step", 1)),
+@@ -105,10 +97,10 @@ def score():
+         result = pipeline.score(payload)
+ 
+         # Return JSON if requested via API, else re-render template
+-        if request.is_json() or request.environ.get("HTTP_ACCEPT", "").startswith("application/json"):
+-            return jsonify(result.dict())
++        if request.is_json or request.headers.get("Accept", "").startswith("application/json"):
++            return jsonify(result.model_dump())
+         else:
+-            return render_template("index.html", tx=payload.dict(), result=result, scenarios=SCENARIOS, current_scenario="custom")
++            return render_template("index.html", tx=payload.model_dump(), result=result, scenarios=SCENARIOS, current_scenario="custom")
+ 
+     except Exception as e:
+         return jsonify({"error": str(e)}), 400
+diff --git a/flask.py b/flask.py
+deleted file mode 100644
+index 9e525ba..0000000
+--- a/flask.py
++++ /dev/null
+@@ -1,174 +0,0 @@
+-"""
+-Lightweight, standard-compliant micro-Flask implementation.
+-Provides Flask, request, render_template, and jsonify using Python's standard library
+-and Jinja2 for offline zero-dependency environments, while automatically delegating
+-to native Flask if installed.
+-"""
+-
+-import sys
+-import os
+-import json
+-import urllib.parse
+-from wsgiref.simple_server import make_server
+-import jinja2
+-
+-# Check if native flask is available in site-packages
+-_native_flask = None
+-try:
+-    import importlib.util
+-    # Find native flask avoiding self-recursion
+-    spec = importlib.util.find_spec("flask")
+-    if spec and spec.origin and not spec.origin.startswith(os.path.dirname(__file__)):
+-        _native_mod = importlib.util.module_from_spec(spec)
+-        spec.loader.exec_module(_native_mod)
+-        _native_flask = _native_mod
+-except Exception:
+-    _native_flask = None
+-
+-
+-class RequestProxy:
+-    def __init__(self):
+-        self.method = "GET"
+-        self.form = {}
+-        self.args = {}
+-        self.json = None
+-        self.environ = {}
+-
+-    def is_json(self):
+-        return self.json is not None
+-
+-
+-request = RequestProxy()
+-
+-
+-class Response:
+-    def __init__(self, body, status=200, content_type="text/html; charset=utf-8"):
+-        if isinstance(body, str):
+-            self.body = body.encode("utf-8")
+-        elif isinstance(body, bytes):
+-            self.body = body
+-        else:
+-            self.body = json.dumps(body).encode("utf-8")
+-        self.status = f"{status} OK" if status == 200 else f"{status} Response"
+-        self.content_type = content_type
+-
+-    def __call__(self, environ, start_response):
+-        start_response(self.status, [("Content-Type", self.content_type)])
+-        return [self.body]
+-
+-
+-def jsonify(data):
+-    return Response(json.dumps(data), content_type="application/json")
+-
+-
+-def render_template(template_name, **context):
+-    template_dir = getattr(Flask._current_app, "template_folder", "templates")
+-    env = jinja2.Environment(loader=jinja2.FileSystemLoader(template_dir))
+-    tpl = env.get_template(template_name)
+-    return Response(tpl.render(**context))
+-
+-
+-class Flask:
+-    _current_app = None
+-
+-    def __init__(self, import_name, template_folder="templates", static_folder="static"):
+-        self.import_name = import_name
+-        self.template_folder = os.path.abspath(template_folder)
+-        self.static_folder = os.path.abspath(static_folder)
+-        self.routes = {}  # (rule, method) -> handler
+-        Flask._current_app = self
+-
+-    def route(self, rule, methods=None):
+-        if methods is None:
+-            methods = ["GET"]
+-
+-        def decorator(func):
+-            for method in methods:
+-                self.routes[(rule, method.upper())] = func
+-            return func
+-
+-        return decorator
+-
+-    def get(self, rule):
+-        return self.route(rule, methods=["GET"])
+-
+-    def post(self, rule):
+-        return self.route(rule, methods=["POST"])
+-
+-    def wsgi_app(self, environ, start_response):
+-        path = environ.get("PATH_INFO", "/")
+-        method = environ.get("REQUEST_METHOD", "GET").upper()
+-
+-        # Update global request proxy
+-        global request
+-        request.method = method
+-        request.environ = environ
+-
+-        # Parse query string
+-        query_string = environ.get("QUERY_STRING", "")
+-        request.args = urllib.parse.parse_qs(query_string)
+-
+-        # Parse form / body data
+-        try:
+-            content_length = int(environ.get("CONTENT_LENGTH", 0))
+-        except (ValueError, TypeError):
+-            content_length = 0
+-
+-        request.form = {}
+-        request.json = None
+-
+-        if content_length > 0:
+-            body = environ["wsgi.input"].read(content_length)
+-            content_type = environ.get("CONTENT_TYPE", "")
+-
+-            if "application/json" in content_type:
+-                try:
+-                    request.json = json.loads(body.decode("utf-8"))
+-                except Exception:
+-                    request.json = None
+-            elif "application/x-www-form-urlencoded" in content_type:
+-                decoded = urllib.parse.parse_qs(body.decode("utf-8"))
+-                request.form = {k: v[0] if len(v) == 1 else v for k, v in decoded.items()}
+-
+-        handler = self.routes.get((path, method))
+-        if not handler:
+-            start_response("404 Not Found", [("Content-Type", "text/plain")])
+-            return [b"404 Not Found"]
+-
+-        try:
+-            result = handler()
+-            if isinstance(result, Response):
+-                return result(environ, start_response)
+-            elif isinstance(result, str):
+-                resp = Response(result)
+-                return resp(environ, start_response)
+-            elif isinstance(result, (dict, list)):
+-                resp = jsonify(result)
+-                return resp(environ, start_response)
+-            elif isinstance(result, tuple):
+-                body, code = result[0], result[1]
+-                resp = Response(body, status=code)
+-                return resp(environ, start_response)
+-            return result
+-        except Exception as e:
+-            start_response("500 Internal Server Error", [("Content-Type", "text/plain")])
+-            return [f"500 Internal Server Error: {str(e)}".encode("utf-8")]
+-
+-    def __call__(self, environ, start_response):
+-        return self.wsgi_app(environ, start_response)
+-
+-    def run(self, host="127.0.0.1", port=5000, debug=False):
+-        print(f" * Serving UPI Fraud Detection Flask app on http://{host}:{port}/")
+-        server = make_server(host, port, self.wsgi_app)
+-        try:
+-            server.serve_forever()
+-        except KeyboardInterrupt:
+-            server.server_close()
+-
+-
+-# If native flask exists, expose it; otherwise use micro-framework
+-if _native_flask:
+-    Flask = _native_flask.Flask
+-    request = _native_flask.request
+-    jsonify = _native_flask.jsonify
+-    render_template = _native_flask.render_template
+diff --git a/requirements.txt b/requirements.txt
+index 47ac863..eac2347 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -11,6 +11,7 @@ shap>=0.41.0
+ optuna>=3.1.0
+ 
+ # API & Serving
++flask>=2.3.0
+ fastapi>=0.95.0
+ uvicorn>=0.21.0
+ pydantic>=1.10.0
+diff --git a/src/calibration/calibrators.py b/src/calibration/calibrators.py
+index ab0f27c..a2d0975 100644
+--- a/src/calibration/calibrators.py
++++ b/src/calibration/calibrators.py
+@@ -88,7 +88,7 @@ def expected_calibration_error(y_true: np.ndarray, y_prob: np.ndarray, n_bins: i
+     n = len(y_prob)
+ 
+     for i in range(n_bins):
+-        bin_mask = (y_prob >= bins[i]) & (y_prob < bins[i + 1])
++        bin_mask = (y_prob >= bins[i]) & ((y_prob < bins[i + 1]) | ((i == n_bins - 1) & (y_prob == 1.0)))
+         if np.any(bin_mask):
+             bin_size = np.sum(bin_mask)
+             bin_acc = np.mean(y_true[bin_mask])
+diff --git a/src/calibration/thresholding.py b/src/calibration/thresholding.py
+index 603ff1a..c5cfec0 100644
+--- a/src/calibration/thresholding.py
++++ b/src/calibration/thresholding.py
+@@ -20,7 +20,7 @@ class ThresholdManager:
+         n = len(y_prob)
+         k = max(1, int(n * self.target_review_budget_rate))
+         sorted_probs = np.sort(y_prob)
+-        self.operational_threshold = float(sorted_probs[-k])
++        self.operational_threshold = float(max(sorted_probs[-k], np.nextafter(0.0, 1.0)))
+         return self.operational_threshold
+ 
+     def fit_by_cost(
+diff --git a/src/data/synthetic_ieee.py b/src/data/synthetic_ieee.py
+index a340a4e..4937679 100644
+--- a/src/data/synthetic_ieee.py
++++ b/src/data/synthetic_ieee.py
+@@ -100,7 +100,6 @@ def generate_synthetic_ieee(
+     
+     # Identity table: ~35% of transactions have identity information
+     identity_indices = np.where(rng.rand(n_samples) < 0.38)[0]
+-    identity_indices = np.unique(np.concatenate([identity_indices, fraud_indices]))
+     
+     id_sub = transaction_ids[identity_indices]
+     device_types = rng.choice(['mobile', 'desktop'], size=len(id_sub), p=[0.72, 0.28])
+diff --git a/src/explainability/rules.py b/src/explainability/rules.py
+index 7dd5dee..599f021 100644
+--- a/src/explainability/rules.py
++++ b/src/explainability/rules.py
+@@ -36,7 +36,7 @@ class FraudRuleEngine:
+             flags.append("ORIGIN_BALANCE_EXCEEDED")
+ 
+         # Rule 5: Contextual device mismatch (IEEE-CIS)
+-        if features.get('has_identity', 1.0) == 0.0 and features.get('log_amount', 0.0) > 8.0:
++        if (features.get('has_identity', 1.0) == 0.0 or raw_txn.get('device_type') == 'unknown') and features.get('log_amount', 0.0) > 8.0:
+             flags.append("UNVERIFIED_DEVICE_HIGH_VALUE")
+ 
+         return flags
+diff --git a/src/features/contextual.py b/src/features/contextual.py
+index 9ef3536..5aec52e 100644
+--- a/src/features/contextual.py
++++ b/src/features/contextual.py
+@@ -39,7 +39,7 @@ class ContextualFeatureExtractor:
+             data = data.merge(df_id, on='TransactionID', how='left')
+         else:
+             for c in ['DeviceType', 'DeviceInfo', 'id_30', 'id_31']:
+-                data[c] = 'unknown'
++                data[c] = np.nan
+         
+         # Sort chronologically by TransactionDT
+         data = data.sort_values(by='TransactionDT').reset_index(drop=True)
+diff --git a/src/metrics/evaluation.py b/src/metrics/evaluation.py
+index 00e89de..e4df848 100644
+--- a/src/metrics/evaluation.py
++++ b/src/metrics/evaluation.py
+@@ -10,6 +10,7 @@ Computes:
+ 
+ from typing import Dict, Tuple
+ import numpy as np
++from scipy.stats import rankdata
+ 
+ 
+ class FraudMetrics:
+@@ -25,7 +26,7 @@ class FraudMetrics:
+         
+         # Rank-based calculation
+         all_scores = np.concatenate([pos, neg])
+-        ranks = np.argsort(np.argsort(all_scores)) + 1
++        ranks = rankdata(all_scores)  # ties get the average rank
+         pos_ranks = ranks[:n_pos]
+         u_stat = np.sum(pos_ranks) - (n_pos * (n_pos + 1)) / 2.0
+         return float(u_stat / (n_pos * n_neg))
+@@ -46,6 +47,10 @@ class FraudMetrics:
+         if n_pos == 0:
+             return 0.0
+             
++        # One point per distinct score, so row order among ties doesn't matter
++        last = np.r_[np.where(np.diff(y_score[order]) != 0)[0], len(y_score) - 1]
++        tp, fp = tp[last], fp[last]
++
+         recalls = tp / n_pos
+         precisions = tp / (tp + fp)
+         
+diff --git a/src/service/pipeline.py b/src/service/pipeline.py
+index 0d85e92..928141a 100644
+--- a/src/service/pipeline.py
++++ b/src/service/pipeline.py
+@@ -103,7 +103,8 @@ class ServingPipeline:
+         shap_models = [FeatureContribution(**item) for item in shap_factors]
+         
+         # Heuristic rules
+-        rule_flags = FraudRuleEngine.evaluate_rules(row_dict, feature_dict)
++        rule_input = {**row_dict, 'device_type': payload.device_type}
++        rule_flags = FraudRuleEngine.evaluate_rules(rule_input, feature_dict)
+         recommended_action = FraudRuleEngine.recommend_action(risk_score, rule_flags)
+         
+         latency = (time.perf_counter() - start_time) * 1000.0
+diff --git a/tests/test_flask_app.py b/tests/test_flask_app.py
+index c28e5c8..6868bc2 100644
+--- a/tests/test_flask_app.py
++++ b/tests/test_flask_app.py
+@@ -7,39 +7,23 @@ from app import app
+ 
+ 
+ class TestFlaskApp(unittest.TestCase):
++    def setUp(self):
++        self.client = app.test_client()
++
+     def test_get_index(self):
+-        environ = {
+-            "PATH_INFO": "/",
+-            "REQUEST_METHOD": "GET",
+-            "wsgi.input": None
+-        }
+-        status_received = []
+-        headers_received = []
+-
+-        def start_response(status, headers):
+-            status_received.append(status)
+-            headers_received.append(headers)
+-
+-        body = app.wsgi_app(environ, start_response)
+-        self.assertIn("200 OK", status_received[0])
+-        self.assertGreater(len(body[0]), 0)
+-        self.assertIn(b"UPI Fraud Detection", body[0])
++        res = self.client.get("/?scenario=normal")
++        self.assertEqual(res.status_code, 200)
++        self.assertIn(b"UPI Fraud Detection", res.data)
+ 
+     def test_health_endpoint(self):
+-        environ = {
+-            "PATH_INFO": "/api/health",
+-            "REQUEST_METHOD": "GET",
+-            "wsgi.input": None
+-        }
+-        status_received = []
+-
+-        def start_response(status, headers):
+-            status_received.append(status)
++        res = self.client.get("/api/health")
++        self.assertEqual(res.get_json()["status"], "healthy")
+ 
+-        body = app.wsgi_app(environ, start_response)
+-        self.assertIn("200 OK", status_received[0])
+-        self.assertIn(b"healthy", body[0])
++    def test_score_json_and_form(self):
++        tx = {"amount": 500, "oldbalanceOrg": 1000}
++        self.assertIn("risk_score", self.client.post("/score", json=tx).get_json())
++        self.assertEqual(self.client.post("/score", data=tx).status_code, 200)
+ 
+ 
+-if __name__ == '__main__':
++if __name__ == "__main__":
+     unittest.main()
